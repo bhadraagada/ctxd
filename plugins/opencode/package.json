@@ -1,0 +1,15 @@
+{
+  "name": "ctxd-opencode-plugin",
+  "version": "0.1.0",
+  "description": "ctxd plugin for OpenCode - exports context to ctxd daemon",
+  "type": "module",
+  "main": "index.ts",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "peerDependencies": {
+    "@opencode-ai/plugin": ">=1.0.0"
+  },
+  "author": "",
+  "license": "MIT"
+}

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "anthropic/claude-sonnet-4",
+  "provider": {
+    "openrouter": {
+      "name": "OpenRouter",
+      "api": "openai",
+      "options": {
+        "apiKey": "{env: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}",
+        "baseURL": "https://openrouter.ai/api/v1"
+      }
+    }
+  },
+  "plugin": [
+    "file:///C:/Users/LENOVO/Desktop/ctxd/plugins/opencode"
+  ]
+}
