@@ -169,6 +169,10 @@ func (d *Daemon) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/session", d.handleListSessions)
 	mux.HandleFunc("GET /v1/session/{id}", d.handleGetSession)
 	mux.HandleFunc("POST /v1/session/{id}/end", d.handleEndSession)
+
+	// Hook API - for AI CLI tool integration
+	mux.HandleFunc("GET /v1/hook/context", d.handleHookContext)
+	mux.HandleFunc("POST /v1/hook/capture", d.handleHookCapture)
 }
 
 // Middleware
@@ -892,3 +896,215 @@ func IsRunning() bool {
 
 // Unused but available for git integration
 var _ = git.Detect
+
+// Hook handlers - for AI CLI tool integration
+
+// handleHookContext returns formatted context for hook consumption.
+// GET /v1/hook/context?repo=...&tool=...&format=...
+func (d *Daemon) handleHookContext(w http.ResponseWriter, r *http.Request) {
+	repo := r.URL.Query().Get("repo")
+	tool := r.URL.Query().Get("tool")
+	format := r.URL.Query().Get("format")
+	if format == "" {
+		format = "markdown"
+	}
+
+	// Get memory context
+	req := memory.ContextRequest{
+		Repo: repo,
+		Tool: tool,
+	}
+	scopes := memory.MergeOrder(req)
+	memories, err := d.store.GetContextMemories(scopes)
+	if err != nil {
+		d.jsonError(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	memBlocks := memory.BlocksFromMemories(memories)
+	memCtx := &memory.ContextResponse{
+		Blocks:    memBlocks,
+		Scopes:    scopes,
+		Timestamp: time.Now(),
+	}
+
+	// Get session context
+	sessReq := &session.ContextRequest{
+		Repo:             repo,
+		Tool:             tool,
+		IncludeTask:      true,
+		IncludeDecisions: true,
+		IncludeLearnings: true,
+		IncludeErrors:    true,
+	}
+	sessCtx, _ := d.sessionStore.GetContext(sessReq)
+
+	// Format the combined context
+	var output string
+	switch format {
+	case "xml":
+		output = formatHookContextXML(memCtx, sessCtx)
+	case "json":
+		// For JSON, return structured data
+		w.Header().Set("Content-Type", "application/json")
+		d.jsonResponse(w, map[string]interface{}{
+			"memory_context":  memCtx,
+			"session_context": sessCtx,
+		})
+		return
+	default:
+		output = formatHookContextMarkdown(memCtx, sessCtx)
+	}
+
+	// Return plain text for hook consumption
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Write([]byte(output))
+}
+
+// handleHookCapture captures context from AI tool hooks.
+// POST /v1/hook/capture
+func (d *Daemon) handleHookCapture(w http.ResponseWriter, r *http.Request) {
+	var capture struct {
+		Tool       string                 `json:"tool"`
+		Repo       string                 `json:"repo"`
+		Event      string                 `json:"event"` // pre_prompt, post_response, etc.
+		Content    string                 `json:"content,omitempty"`
+		Task       *session.Task          `json:"task,omitempty"`
+		Decision   *session.Decision      `json:"decision,omitempty"`
+		Learning   *session.Learning      `json:"learning,omitempty"`
+		Error      *session.ErrorContext  `json:"error,omitempty"`
+		Metadata   map[string]interface{} `json:"metadata,omitempty"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&capture); err != nil {
+		d.jsonError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if capture.Tool == "" {
+		d.jsonError(w, "tool is required", http.StatusBadRequest)
+		return
+	}
+
+	// Build session push from capture
+	push := &session.SessionPush{
+		Tool: capture.Tool,
+		Repo: capture.Repo,
+	}
+
+	if capture.Task != nil {
+		push.Task = capture.Task
+	}
+
+	if capture.Decision != nil {
+		push.Decisions = []session.Decision{*capture.Decision}
+	}
+
+	if capture.Learning != nil {
+		push.Learnings = []session.Learning{*capture.Learning}
+	}
+
+	if capture.Error != nil {
+		push.Errors = []session.ErrorContext{*capture.Error}
+	}
+
+	// Push to session store
+	sess, err := d.sessionStore.Push(push)
+	if err != nil {
+		d.jsonError(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	d.logger.Printf("Hook capture from %s: event=%s session=%s", capture.Tool, capture.Event, sess.ID)
+
+	d.jsonResponse(w, map[string]interface{}{
+		"captured":   true,
+		"session_id": sess.ID,
+		"event":      capture.Event,
+	})
+}
+
+// formatHookContextMarkdown formats context as markdown for hooks.
+func formatHookContextMarkdown(memCtx *memory.ContextResponse, sessCtx *session.ContextResponse) string {
+	var sb strings.Builder
+
+	// Add memory context
+	if memCtx != nil && len(memCtx.Blocks) > 0 {
+		sb.WriteString("# Project Context\n\n")
+		for _, block := range memCtx.Blocks {
+			sb.WriteString(fmt.Sprintf("## %s\n\n", block.Title))
+			sb.WriteString(block.Content)
+			sb.WriteString("\n\n")
+		}
+	}
+
+	// Add session context
+	if sessCtx != nil && sessCtx.ContextBlock != "" {
+		if sb.Len() > 0 {
+			sb.WriteString("---\n\n")
+		}
+		sb.WriteString(sessCtx.ContextBlock)
+	}
+
+	return strings.TrimSpace(sb.String())
+}
+
+// formatHookContextXML formats context as XML for hooks.
+func formatHookContextXML(memCtx *memory.ContextResponse, sessCtx *session.ContextResponse) string {
+	var sb strings.Builder
+	sb.WriteString("<ctxd-context>\n")
+
+	// Add memory context
+	if memCtx != nil && len(memCtx.Blocks) > 0 {
+		sb.WriteString("  <project-context>\n")
+		for _, block := range memCtx.Blocks {
+			sb.WriteString(fmt.Sprintf("    <section title=\"%s\">\n", escapeXMLAttr(block.Title)))
+			sb.WriteString("      ")
+			sb.WriteString(escapeXMLContent(block.Content))
+			sb.WriteString("\n    </section>\n")
+		}
+		sb.WriteString("  </project-context>\n")
+	}
+
+	// Add session context summary
+	if sessCtx != nil {
+		sb.WriteString("  <session-context>\n")
+		if sessCtx.CurrentTask != nil {
+			sb.WriteString(fmt.Sprintf("    <task status=\"%s\">%s</task>\n",
+				sessCtx.CurrentTask.Status,
+				escapeXMLContent(sessCtx.CurrentTask.Description)))
+		}
+		if len(sessCtx.KeyDecisions) > 0 {
+			sb.WriteString("    <decisions>\n")
+			for _, d := range sessCtx.KeyDecisions {
+				sb.WriteString(fmt.Sprintf("      <decision>%s</decision>\n", escapeXMLContent(d.What)))
+			}
+			sb.WriteString("    </decisions>\n")
+		}
+		if len(sessCtx.OpenErrors) > 0 {
+			sb.WriteString("    <errors>\n")
+			for _, e := range sessCtx.OpenErrors {
+				sb.WriteString(fmt.Sprintf("      <error>%s</error>\n", escapeXMLContent(e.Error)))
+			}
+			sb.WriteString("    </errors>\n")
+		}
+		sb.WriteString("  </session-context>\n")
+	}
+
+	sb.WriteString("</ctxd-context>")
+	return sb.String()
+}
+
+func escapeXMLAttr(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	s = strings.ReplaceAll(s, "\"", "&quot;")
+	return s
+}
+
+func escapeXMLContent(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	return s
+}

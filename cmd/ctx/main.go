@@ -121,6 +121,10 @@ func run(args []string) error {
 	case "proxy":
 		return cmdProxy(cmdArgs)
 
+	// Hook command - for AI CLI tool integration
+	case "hook":
+		return cmdHook(cmdArgs)
+
 	default:
 		return fmt.Errorf("unknown command: %s\nRun 'ctx help' for usage", cmd)
 	}
@@ -183,6 +187,12 @@ Proxy Commands:
   proxy stop       Stop the proxy
   proxy status     Check proxy status
   proxy captured   List captured contexts
+
+Hook Commands:
+  hook context     Output context for hook consumption (stdout)
+  hook setup       Setup hooks for an AI CLI tool
+  hook capture     Capture context from hook event
+  hook test        Test hook integration
 
 Examples:
   ctx start                        # Start the daemon
@@ -2507,5 +2517,436 @@ func cmdProxyCaptured(args []string) error {
 	w.Flush()
 
 	fmt.Printf("\nTotal: %s captured contexts\n", color.Highlight(strconv.Itoa(result.Count)))
+	return nil
+}
+
+// Hook commands - for AI CLI tool integration
+
+func cmdHook(args []string) error {
+	if len(args) == 0 {
+		fmt.Println("Hook commands for AI CLI tool integration:")
+		fmt.Println()
+		fmt.Println("  ctx hook context   Output context for hook consumption")
+		fmt.Println("  ctx hook setup     Setup hooks for an AI CLI tool")
+		fmt.Println("  ctx hook capture   Capture context from hook event")
+		fmt.Println("  ctx hook test      Test hook integration")
+		fmt.Println()
+		fmt.Println("Usage with Claude Code:")
+		fmt.Println("  Add to .claude/settings.json:")
+		fmt.Println("  {")
+		fmt.Println("    \"hooks\": {")
+		fmt.Println("      \"user_prompt_submit\": [")
+		fmt.Println("        {")
+		fmt.Println("          \"matcher\": \"\",")
+		fmt.Println("          \"hooks\": [{")
+		fmt.Println("            \"type\": \"command\",")
+		fmt.Println("            \"command\": \"ctx hook context\"")
+		fmt.Println("          }]")
+		fmt.Println("        }")
+		fmt.Println("      ]")
+		fmt.Println("    }")
+		fmt.Println("  }")
+		return nil
+	}
+
+	switch args[0] {
+	case "context":
+		return cmdHookContext(args[1:])
+	case "setup":
+		return cmdHookSetup(args[1:])
+	case "capture":
+		return cmdHookCapture(args[1:])
+	case "test":
+		return cmdHookTest(args[1:])
+	default:
+		return fmt.Errorf("unknown hook command: %s", args[0])
+	}
+}
+
+// cmdHookContext outputs context to stdout for hook consumption.
+// This is the main command that AI CLI tools call via their hook system.
+func cmdHookContext(args []string) error {
+	// Parse flags
+	format := "markdown"
+	tool := "claude"
+	repo := ""
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--format", "-f":
+			if i+1 < len(args) {
+				format = args[i+1]
+				i++
+			}
+		case "--tool", "-t":
+			if i+1 < len(args) {
+				tool = args[i+1]
+				i++
+			}
+		case "--repo", "-r":
+			if i+1 < len(args) {
+				repo = args[i+1]
+				i++
+			}
+		}
+	}
+
+	// Auto-detect repo if not provided
+	if repo == "" {
+		cwd, _ := os.Getwd()
+		repoInfo, _ := git.Detect(cwd)
+		if repoInfo != nil && repoInfo.Remote != "" {
+			repo = repoInfo.Remote
+		}
+	}
+
+	// Build query
+	params := []string{fmt.Sprintf("format=%s", format)}
+	if tool != "" {
+		params = append(params, "tool="+tool)
+	}
+	if repo != "" {
+		params = append(params, "repo="+repo)
+	}
+
+	// Try to get from daemon
+	cfg, err := config.Load()
+	if err == nil {
+		resp, err := http.Get(cfg.BaseURL() + "/v1/hook/context?" + strings.Join(params, "&"))
+		if err == nil {
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			// Output directly to stdout for hook consumption
+			fmt.Print(string(body))
+			return nil
+		}
+	}
+
+	// Fallback: if daemon not running, output a message
+	// This allows graceful degradation
+	fmt.Println("<!-- ctxd daemon not running. Start with: ctx start -->")
+	return nil
+}
+
+// cmdHookSetup sets up hooks for a specific AI CLI tool.
+func cmdHookSetup(args []string) error {
+	if len(args) == 0 {
+		fmt.Println("Setup hooks for an AI CLI tool:")
+		fmt.Println()
+		fmt.Println("  ctx hook setup claude     Setup hooks for Claude Code")
+		fmt.Println("  ctx hook setup opencode   Setup hooks for OpenCode")
+		fmt.Println("  ctx hook setup cursor     Setup hooks for Cursor")
+		fmt.Println("  ctx hook setup aider      Setup hooks for Aider")
+		fmt.Println()
+		return nil
+	}
+
+	tool := args[0]
+	switch tool {
+	case "claude":
+		return setupClaudeCodeHooks()
+	case "opencode":
+		return setupOpenCodeHooks()
+	case "cursor":
+		color.Infof("Cursor uses .cursorrules file instead of hooks.")
+		color.Infof("Use 'ctx cursor inject' to inject context.")
+		return nil
+	case "aider":
+		color.Infof("Aider uses read files instead of hooks.")
+		color.Infof("Use 'ctx aider context' to create .aider.context.md")
+		return nil
+	default:
+		return fmt.Errorf("unknown tool: %s", tool)
+	}
+}
+
+func setupClaudeCodeHooks() error {
+	// Find ctx executable path
+	ctxPath, err := os.Executable()
+	if err != nil {
+		ctxPath = "ctx"
+	}
+
+	// Determine settings path
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("could not find home directory: %w", err)
+	}
+
+	var settingsPath string
+	switch runtime.GOOS {
+	case "windows":
+		settingsPath = fmt.Sprintf("%s\\.claude\\settings.json", home)
+	case "darwin":
+		settingsPath = fmt.Sprintf("%s/.claude/settings.json", home)
+	default:
+		settingsPath = fmt.Sprintf("%s/.claude/settings.json", home)
+	}
+
+	// Create the directory if it doesn't exist
+	settingsDir := strings.TrimSuffix(settingsPath, "settings.json")
+	if err := os.MkdirAll(settingsDir, 0755); err != nil {
+		return fmt.Errorf("failed to create .claude directory: %w", err)
+	}
+
+	// Read existing settings or create new
+	var settings map[string]interface{}
+	if data, err := os.ReadFile(settingsPath); err == nil {
+		if err := json.Unmarshal(data, &settings); err != nil {
+			settings = make(map[string]interface{})
+		}
+	} else {
+		settings = make(map[string]interface{})
+	}
+
+	// Add hooks configuration
+	hookCommand := fmt.Sprintf("%s hook context", ctxPath)
+	captureCommand := fmt.Sprintf("%s hook capture --tool claude", ctxPath)
+
+	hooks := map[string]interface{}{
+		"user_prompt_submit": []map[string]interface{}{
+			{
+				"matcher": "",
+				"hooks": []map[string]interface{}{
+					{
+						"type":    "command",
+						"command": hookCommand,
+						"timeout": 5000,
+					},
+				},
+			},
+		},
+	}
+
+	settings["hooks"] = hooks
+
+	// Also show the capture hook as info (requires different setup)
+	color.Infof("Capture command (for post-response hooks): %s", captureCommand)
+
+	// Write settings back
+	data, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	if err := os.WriteFile(settingsPath, data, 0644); err != nil {
+		return err
+	}
+
+	color.Successf("Claude Code hooks configured in %s", settingsPath)
+	fmt.Println()
+	fmt.Println("The following hook was added:")
+	fmt.Printf("  user_prompt_submit: %s\n", hookCommand)
+	fmt.Println()
+	fmt.Println("This will inject ctxd context into every prompt you send.")
+	fmt.Println()
+	fmt.Println("Make sure ctxd daemon is running:")
+	fmt.Println("  ctx start")
+
+	return nil
+}
+
+func setupOpenCodeHooks() error {
+	color.Infof("OpenCode uses a plugin system. See plugins/opencode/ for the plugin.")
+	fmt.Println()
+	fmt.Println("To install the OpenCode plugin:")
+	fmt.Println("  1. Copy plugins/opencode/index.ts to your OpenCode plugins directory")
+	fmt.Println("  2. Or add to your OpenCode configuration")
+	fmt.Println()
+	fmt.Println("The plugin will automatically:")
+	fmt.Println("  - Inject context into prompts")
+	fmt.Println("  - Capture session data after responses")
+	return nil
+}
+
+// cmdHookCapture captures context from hook events.
+func cmdHookCapture(args []string) error {
+	// Parse flags
+	tool := "claude"
+	repo := ""
+	event := "hook"
+	taskDesc := ""
+	learning := ""
+	decision := ""
+	errorMsg := ""
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--tool", "-t":
+			if i+1 < len(args) {
+				tool = args[i+1]
+				i++
+			}
+		case "--repo", "-r":
+			if i+1 < len(args) {
+				repo = args[i+1]
+				i++
+			}
+		case "--event", "-e":
+			if i+1 < len(args) {
+				event = args[i+1]
+				i++
+			}
+		case "--task":
+			if i+1 < len(args) {
+				taskDesc = args[i+1]
+				i++
+			}
+		case "--learning":
+			if i+1 < len(args) {
+				learning = args[i+1]
+				i++
+			}
+		case "--decision":
+			if i+1 < len(args) {
+				decision = args[i+1]
+				i++
+			}
+		case "--error":
+			if i+1 < len(args) {
+				errorMsg = args[i+1]
+				i++
+			}
+		}
+	}
+
+	// Auto-detect repo if not provided
+	if repo == "" {
+		cwd, _ := os.Getwd()
+		repoInfo, _ := git.Detect(cwd)
+		if repoInfo != nil && repoInfo.Remote != "" {
+			repo = repoInfo.Remote
+		}
+	}
+
+	// Build capture payload
+	capture := map[string]interface{}{
+		"tool":  tool,
+		"repo":  repo,
+		"event": event,
+	}
+
+	if taskDesc != "" {
+		capture["task"] = map[string]string{
+			"description": taskDesc,
+			"status":      "in_progress",
+		}
+	}
+
+	if learning != "" {
+		capture["learning"] = map[string]interface{}{
+			"category":  "general",
+			"content":   learning,
+			"timestamp": time.Now(),
+		}
+	}
+
+	if decision != "" {
+		capture["decision"] = map[string]interface{}{
+			"what":      decision,
+			"timestamp": time.Now(),
+		}
+	}
+
+	if errorMsg != "" {
+		capture["error"] = map[string]interface{}{
+			"error":     errorMsg,
+			"timestamp": time.Now(),
+		}
+	}
+
+	resp, err := apiPost("/v1/hook/capture", capture)
+	if err != nil {
+		// Silent failure for hooks - don't disrupt the AI tool
+		return nil
+	}
+
+	var result struct {
+		Captured  bool   `json:"captured"`
+		SessionID string `json:"session_id"`
+	}
+	json.Unmarshal(resp, &result)
+
+	if result.Captured {
+		// Output minimal feedback for hooks
+		fmt.Printf("captured: %s\n", result.SessionID)
+	}
+
+	return nil
+}
+
+// cmdHookTest tests the hook integration.
+func cmdHookTest(args []string) error {
+	fmt.Println(color.Highlight("Testing ctxd hook integration"))
+	fmt.Println(color.Highlight("=============================="))
+	fmt.Println()
+
+	// Check if daemon is running
+	fmt.Print("Daemon: ")
+	if daemon.IsRunning() {
+		cfg, _ := config.Load()
+		fmt.Printf("%s on %s\n", color.Success("Running"), cfg.Address())
+	} else {
+		fmt.Printf("%s (start with 'ctx start')\n", color.Warning("Not running"))
+		return nil
+	}
+
+	// Test hook context endpoint
+	fmt.Print("\nHook context endpoint: ")
+	cfg, _ := config.Load()
+	resp, err := http.Get(cfg.BaseURL() + "/v1/hook/context?tool=test")
+	if err != nil {
+		fmt.Printf("%s %v\n", color.Error("Error:"), err)
+	} else {
+		defer resp.Body.Close()
+		if resp.StatusCode == 200 {
+			fmt.Println(color.Success("OK"))
+
+			// Show sample output
+			body, _ := io.ReadAll(resp.Body)
+			content := string(body)
+			if len(content) > 200 {
+				content = content[:200] + "..."
+			}
+			fmt.Println()
+			fmt.Println("Sample output:")
+			fmt.Println(color.Muted("---"))
+			fmt.Println(content)
+			fmt.Println(color.Muted("---"))
+		} else {
+			fmt.Printf("%s status %d\n", color.Warning("Warning:"), resp.StatusCode)
+		}
+	}
+
+	// Test capture endpoint
+	fmt.Print("\nHook capture endpoint: ")
+	testCapture := map[string]interface{}{
+		"tool":  "test",
+		"event": "test",
+	}
+	captureResp, err := apiPost("/v1/hook/capture", testCapture)
+	if err != nil {
+		fmt.Printf("%s %v\n", color.Error("Error:"), err)
+	} else {
+		var result struct {
+			Captured bool `json:"captured"`
+		}
+		json.Unmarshal(captureResp, &result)
+		if result.Captured {
+			fmt.Println(color.Success("OK"))
+		} else {
+			fmt.Println(color.Warning("No capture"))
+		}
+	}
+
+	// Show hook command
+	ctxPath, _ := os.Executable()
+	fmt.Println()
+	fmt.Println("Hook command for AI tools:")
+	fmt.Printf("  %s hook context\n", ctxPath)
+	fmt.Println()
+	fmt.Println("Test it manually:")
+	fmt.Printf("  %s hook context --format markdown\n", ctxPath)
+
 	return nil
 }
